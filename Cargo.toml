@@ -1,0 +1,18 @@
+[package]
+name = "trit-algebra"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT"
+description = "Balanced ternary as one algebra: Trit/Z3, exact balanced-ternary integers, 5-trits-per-byte packing, lattice logic, polynomials and a trit trie. Zero dependencies."
+repository = "https://github.com/SuperInstance/trit-algebra"
+homepage = "https://github.com/SuperInstance/trit-algebra"
+documentation = "https://docs.rs/trit-algebra"
+keywords = ["ternary", "balanced-ternary", "trit", "algebra", "z3"]
+categories = ["algorithms", "data-structures", "mathematics"]
+readme = "README.md"
+
+[dependencies]
+
+[profile.release]
+lto = true
