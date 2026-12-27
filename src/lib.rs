@@ -1,34 +1,7 @@
-//! # trit-algebra
-//!
-//! Balanced ternary as **one algebra**, not 87 applications each re-deriving it.
-//!
-//! The unasked question behind the SuperInstance ternary fleet
-//! (84 `ternary-*` crates + `silo-core`, see
-//! `SuperInstance/synergy-brainstorming` COMBINATIONS #6) is: what is Z₃ as a
-//! complete arithmetic/geometry, such that each application is an application
-//! rather than a re-derivation? This crate is that core slice:
-//!
-//! * [`Trit`] — the digit {−1, 0, +1} with Z₃ arithmetic, Kleene logic and
-//!   lattice meet/join (negation is the symmetry: `−(−1) = +1`).
-//! * [`BalancedInt`] — exact arbitrary-precision balanced-ternary integers.
-//!   No floating point anywhere in the integer path; negation is digitwise.
-//! * [`pack5`]/[`unpack5`] — dense packing, **5 trits per byte** (3⁵ = 243 ≤ 256),
-//!   1.6 bits/trit vs the 2 bits/trit of the usual 2-bit scheme.
-//! * [`TritVec`] — vectors over Z₃: dot, distances, pointwise lattice ops,
-//!   consensus, entropy.
-//! * Polynomials, convolution and 3×3 determinants over Z₃ (the `silo-core`
-//!   seed surface), and [`TritTrie`], the data-structure parity slice:
-//!   a map keyed by trit sequences.
-//!
-//! Applications (btree, bloom filter, consensus, scheduling, attention, …)
-//! belong in `examples/` or downstream crates, built on these types.
-//! Originals are never deleted; this crate earns its place by parity tests
-//! against their documented numbers (see `tests/parity.rs`).
-//!
-//! Zero dependencies, no `unsafe`.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![warn(clippy::unwrap_used, clippy::expect_used)]
 // Matrix/column code indexes by design; iterator rewrites obscure it.
 #![allow(clippy::needless_range_loop)]
 
@@ -96,8 +69,12 @@ impl Trit {
 
     /// Z₃ multiplication (ordinary product, already in {−1,0,+1}).
     pub fn mul_z3(self, other: Trit) -> Trit {
-        // SAFETY of unwrap: product of two values in {-1,0,1} is in {-1,0,1}.
-        Trit::from_value(self.value() * other.value()).unwrap_or(Trit::Zero)
+        // Product of two values in {-1, 0, 1} is in {-1, 0, 1}.
+        match self.value() * other.value() {
+            -1 => Trit::Neg,
+            1 => Trit::Pos,
+            _ => Trit::Zero,
+        }
     }
 
     /// Multiplicative inverse in Z₃∖{0}: each non-zero trit is self-inverse.
@@ -136,7 +113,8 @@ impl Trit {
         }
     }
 
-    /// Majority/consensus of three trits (median); ties are impossible with 3.
+    /// Median of three trits. If any value occurs at least twice it is the
+    /// median (majority); if all three differ the median is `Zero`.
     pub fn consensus3(a: Trit, b: Trit, c: Trit) -> Trit {
         let mut v = [a, b, c];
         v.sort();
@@ -229,6 +207,14 @@ pub enum TritError {
     Empty,
     /// Value does not fit the target integer type.
     Overflow,
+    /// Fewer packed bytes than the requested trit count requires:
+    /// `needed` bytes for the trits, `got` bytes supplied.
+    InsufficientPackedBytes {
+        /// Bytes required: `ceil(len / 5)`.
+        needed: usize,
+        /// Bytes supplied.
+        got: usize,
+    },
 }
 impl fmt::Display for TritError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -237,6 +223,9 @@ impl fmt::Display for TritError {
             TritError::InvalidDigit(c) => write!(f, "invalid trit digit {c:?}"),
             TritError::Empty => write!(f, "empty trit string"),
             TritError::Overflow => write!(f, "overflow"),
+            TritError::InsufficientPackedBytes { needed, got } => {
+                write!(f, "need {needed} packed bytes, got {got}")
+            }
         }
     }
 }
@@ -244,8 +233,12 @@ impl std::error::Error for TritError {}
 
 // ---------------------------------------------------------------- packing
 
-/// Pack trits 5 per byte (base-3, little-endian within the byte).
-/// The final partial group is zero-padded; [`unpack5`] needs the true length.
+/// Pack trits 5 per byte (base-3, little-endian within the byte: the
+/// first trit of a group is the least significant base-3 digit, with
+/// `Neg`/`Zero`/`Pos` encoded as the digits 0/1/2). The output length is
+/// `ceil(trits.len() / 5)`; the unused high digits of a final partial
+/// group are 0, so [`unpack5`] needs the true trit count to know where
+/// the data ends.
 pub fn pack5(trits: &[Trit]) -> Vec<u8> {
     trits
         .chunks(5)
@@ -263,6 +256,13 @@ pub fn pack5(trits: &[Trit]) -> Vec<u8> {
 
 /// Unpack `len` trits from [`pack5`] bytes. Bytes ≥ 243 are rejected —
 /// they are not valid encodings, and silently accepting them would alias.
+///
+/// Only the first `ceil(len / 5)` bytes are read and validated; any
+/// trailing bytes are ignored, so a caller who must reject trailing data
+/// should check `bytes.len() == (len + 4) / 5` itself. Fewer bytes than
+/// `ceil(len / 5)` is [`TritError::InsufficientPackedBytes`]. The unused
+/// high digits of the final byte are not checked: [`pack5`] writes them
+/// as the digit 0 (which would decode as `Neg`), and they carry no trits.
 pub fn unpack5(bytes: &[u8], len: usize) -> Result<Vec<Trit>, TritError> {
     let mut out = Vec::with_capacity(len);
     for &b in bytes {
@@ -286,19 +286,28 @@ pub fn unpack5(bytes: &[u8], len: usize) -> Result<Vec<Trit>, TritError> {
         }
     }
     if out.len() < len {
-        return Err(TritError::Empty);
+        return Err(TritError::InsufficientPackedBytes {
+            needed: (len + 4) / 5,
+            got: bytes.len(),
+        });
     }
     Ok(out)
 }
 
 // ------------------------------------------------------------ BalancedInt
 
-/// Exact arbitrary-precision balanced-ternary integer.
+/// Exact arbitrary-precision balanced-ternary integer:
+/// `value = Σ digits[i] · 3ⁱ` with each digit in {−1, 0, +1}.
 ///
-/// Digits are little-endian, normalized (most-significant digit non-zero,
-/// except zero itself = `[Zero]`). Negation is digitwise — there is no
-/// two's-complement asymmetry: `−x` always exists and `|−x| = |x|`.
-/// No floating point is used anywhere in this type.
+/// Digits are little-endian and normalized (most-significant digit
+/// non-zero, except zero itself = `[Zero]`), so the representation of
+/// every integer is unique and derived `Eq`/`Hash` agree with numeric
+/// equality. An `n`-trit value lies in `[−(3ⁿ−1)/2, (3ⁿ−1)/2]`, and
+/// every integer in that range has an `n`-trit representation. Negation
+/// is digitwise — there is no two's-complement asymmetry: `−x` always
+/// exists, has the same length, and `|−x| = |x|`. The sign of a non-zero
+/// value is its most significant digit. No floating point is used
+/// anywhere in this type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BalancedInt {
     digits: Vec<Trit>, // little-endian, normalized
@@ -319,7 +328,7 @@ impl BalancedInt {
     }
 
     fn normalized(mut digits: Vec<Trit>) -> Self {
-        while digits.len() > 1 && *digits.last().unwrap() == Trit::Zero {
+        while digits.len() > 1 && matches!(digits.last(), Some(Trit::Zero)) {
             digits.pop();
         }
         if digits.is_empty() {
@@ -350,7 +359,11 @@ impl BalancedInt {
 
     /// Sign as a trit.
     pub fn sign(&self) -> Trit {
-        *self.digits.last().unwrap()
+        // Invariant: `digits` is never empty (zero is `[Zero]`).
+        match self.digits.last() {
+            Some(&t) => t,
+            None => Trit::Zero,
+        }
     }
 
     /// From i128, exact.
@@ -455,19 +468,14 @@ impl BalancedInt {
         }
         // Long division from the top trit, keeping a bounded remainder.
         let mut rem: i128 = 0;
-        let mut q_digits_be: Vec<Trit> = Vec::new();
         // Work in magnitude, fix signs at the end.
         let neg = (self.sign() == Trit::Neg) != (d < 0);
         let mag = self.abs();
         let dd = (d as i128).abs();
-        // Quotient digits in balanced ternary are not obtained digitwise
-        // directly; accumulate quotient value columns instead: process
-        // value = value*3 + digit, emit quotient via repeated subtraction
-        // is O(n·d). Instead: convert quotient through columns using
-        // standard base-3 long division on the *unbalanced* representation.
-        // Unbalanced digits u_i ∈ {0,1,2} with same value: u = d+1 offset
-        // trick needs correction; simpler: derive u via from_columns-free
-        // conversion below.
+        // Balanced quotient digits are not obtained digitwise directly, so
+        // divide in the unbalanced base-3 representation (digits {0,1,2},
+        // same value) by ordinary long division, then carry-normalize the
+        // quotient columns back to balanced digits.
         let unbalanced = mag.to_unbalanced_digits();
         let mut q_unbalanced: Vec<u8> = Vec::new();
         for &u in unbalanced.iter().rev() {
@@ -487,7 +495,6 @@ impl BalancedInt {
         } else {
             rem as i64
         };
-        let _ = &mut q_digits_be;
         Some((q, r))
     }
 
@@ -510,7 +517,7 @@ impl BalancedInt {
             out.push(digit as u8);
             carry = (carry - digit) / 3;
         }
-        while out.len() > 1 && *out.last().unwrap() == 0 {
+        while out.len() > 1 && matches!(out.last(), Some(0)) {
             out.pop();
         }
         out
@@ -543,8 +550,8 @@ impl Add for &BalancedInt {
         let n = self.digits.len().max(rhs.digits.len());
         let mut cols = vec![0i64; n + 1];
         for i in 0..n {
-            let a = self.digits.get(i).map(|d| d.value() as i64).unwrap_or(0);
-            let b = rhs.digits.get(i).map(|d| d.value() as i64).unwrap_or(0);
+            let a = self.digits.get(i).map_or(0, |d| d.value() as i64);
+            let b = rhs.digits.get(i).map_or(0, |d| d.value() as i64);
             cols[i] = a + b;
         }
         BalancedInt::from_columns(&cols)
@@ -626,66 +633,135 @@ impl TritVec {
         self.0.is_empty()
     }
 
-    /// Dot product in Z₃. Panics on length mismatch (as in silo-core).
+    /// Dot product in Z₃: `Σ aᵢbᵢ mod 3`, as a balanced residue.
+    /// `None` on length mismatch.
+    pub fn checked_dot_z3(&self, other: &TritVec) -> Option<Trit> {
+        self.checked_dot_int(other).map(Trit::from_mod3)
+    }
+
+    /// Dot product in Z₃.
+    ///
+    /// # Panics
+    /// Panics on length mismatch; see [`TritVec::checked_dot_z3`].
     pub fn dot_z3(&self, other: &TritVec) -> Trit {
         assert_eq!(self.len(), other.len(), "dot_z3 length mismatch");
-        let s: i64 = self
-            .0
-            .iter()
-            .zip(&other.0)
-            .map(|(a, b)| a.value() as i64 * b.value() as i64)
-            .sum();
-        Trit::from_mod3(s)
+        match self.checked_dot_z3(other) {
+            Some(t) => t,
+            None => Trit::Zero, // unreachable: lengths checked above
+        }
+    }
+
+    /// Exact integer dot product `Σ aᵢbᵢ`. `None` on length mismatch.
+    /// The result satisfies `|dot| ≤ len`; it fits `i64` for any vector
+    /// that fits in memory.
+    pub fn checked_dot_int(&self, other: &TritVec) -> Option<i64> {
+        if self.len() != other.len() {
+            return None;
+        }
+        Some(
+            self.0
+                .iter()
+                .zip(&other.0)
+                .map(|(a, b)| a.value() as i64 * b.value() as i64)
+                .sum(),
+        )
     }
 
     /// Exact integer dot product.
+    ///
+    /// # Panics
+    /// Panics on length mismatch; see [`TritVec::checked_dot_int`].
     pub fn dot_int(&self, other: &TritVec) -> i64 {
         assert_eq!(self.len(), other.len(), "dot_int length mismatch");
-        self.0
-            .iter()
-            .zip(&other.0)
-            .map(|(a, b)| a.value() as i64 * b.value() as i64)
-            .sum()
+        self.checked_dot_int(other).unwrap_or_default() // None unreachable: lengths checked above
     }
 
-    /// Manhattan (L1) distance over {−1,0,+1}.
+    /// Manhattan (L1) distance `Σ |aᵢ − bᵢ|` over {−1,0,+1}; each
+    /// coordinate contributes 0, 1, or 2. `None` on length mismatch.
+    pub fn checked_manhattan(&self, other: &TritVec) -> Option<u64> {
+        if self.len() != other.len() {
+            return None;
+        }
+        Some(
+            self.0
+                .iter()
+                .zip(&other.0)
+                .map(|(a, b)| (a.value() as i64 - b.value() as i64).unsigned_abs())
+                .sum(),
+        )
+    }
+
+    /// Manhattan (L1) distance.
+    ///
+    /// # Panics
+    /// Panics on length mismatch; see [`TritVec::checked_manhattan`].
     pub fn manhattan(&self, other: &TritVec) -> u64 {
         assert_eq!(self.len(), other.len(), "manhattan length mismatch");
-        self.0
-            .iter()
-            .zip(&other.0)
-            .map(|(a, b)| (a.value() as i64 - b.value() as i64).unsigned_abs())
-            .sum()
+        self.checked_manhattan(other).unwrap_or_default() // None unreachable: lengths checked above
     }
 
-    /// Hamming distance (positions that differ).
+    /// Hamming distance (positions that differ). `None` on length mismatch.
+    pub fn checked_hamming(&self, other: &TritVec) -> Option<usize> {
+        if self.len() != other.len() {
+            return None;
+        }
+        Some(self.0.iter().zip(&other.0).filter(|(a, b)| a != b).count())
+    }
+
+    /// Hamming distance.
+    ///
+    /// # Panics
+    /// Panics on length mismatch; see [`TritVec::checked_hamming`].
     pub fn hamming(&self, other: &TritVec) -> usize {
         assert_eq!(self.len(), other.len(), "hamming length mismatch");
-        self.0.iter().zip(&other.0).filter(|(a, b)| a != b).count()
+        self.checked_hamming(other).unwrap_or_default() // None unreachable: lengths checked above
+    }
+
+    fn pointwise(&self, other: &TritVec, f: impl Fn(Trit, Trit) -> Trit) -> Option<TritVec> {
+        if self.len() != other.len() {
+            return None;
+        }
+        Some(TritVec(
+            self.0
+                .iter()
+                .zip(&other.0)
+                .map(|(a, b)| f(*a, *b))
+                .collect(),
+        ))
+    }
+
+    /// Pointwise lattice meet (min). `None` on length mismatch.
+    pub fn checked_meet(&self, other: &TritVec) -> Option<TritVec> {
+        self.pointwise(other, |a, b| a.min(b))
     }
 
     /// Pointwise lattice meet (min).
+    ///
+    /// # Panics
+    /// Panics on length mismatch; see [`TritVec::checked_meet`].
     pub fn meet(&self, other: &TritVec) -> TritVec {
-        assert_eq!(self.len(), other.len());
-        TritVec(
-            self.0
-                .iter()
-                .zip(&other.0)
-                .map(|(a, b)| (*a).min(*b))
-                .collect(),
-        )
+        assert_eq!(self.len(), other.len(), "meet length mismatch");
+        match self.checked_meet(other) {
+            Some(v) => v,
+            None => TritVec::new(&[]), // unreachable: lengths checked above
+        }
+    }
+
+    /// Pointwise lattice join (max). `None` on length mismatch.
+    pub fn checked_join(&self, other: &TritVec) -> Option<TritVec> {
+        self.pointwise(other, |a, b| a.max(b))
     }
 
     /// Pointwise lattice join (max).
+    ///
+    /// # Panics
+    /// Panics on length mismatch; see [`TritVec::checked_join`].
     pub fn join(&self, other: &TritVec) -> TritVec {
-        assert_eq!(self.len(), other.len());
-        TritVec(
-            self.0
-                .iter()
-                .zip(&other.0)
-                .map(|(a, b)| (*a).max(*b))
-                .collect(),
-        )
+        assert_eq!(self.len(), other.len(), "join length mismatch");
+        match self.checked_join(other) {
+            Some(v) => v,
+            None => TritVec::new(&[]), // unreachable: lengths checked above
+        }
     }
 
     /// Pointwise negation.
@@ -693,31 +769,55 @@ impl TritVec {
         TritVec(self.0.iter().map(|t| -*t).collect())
     }
 
+    /// Pointwise Z₃ addition. `None` on length mismatch.
+    pub fn checked_add_z3(&self, other: &TritVec) -> Option<TritVec> {
+        self.pointwise(other, |a, b| a.add_z3(b))
+    }
+
     /// Pointwise Z₃ addition.
+    ///
+    /// # Panics
+    /// Panics on length mismatch; see [`TritVec::checked_add_z3`].
     pub fn add_z3(&self, other: &TritVec) -> TritVec {
-        assert_eq!(self.len(), other.len());
-        TritVec(
-            self.0
-                .iter()
-                .zip(&other.0)
-                .map(|(a, b)| a.add_z3(*b))
-                .collect(),
-        )
+        assert_eq!(self.len(), other.len(), "add_z3 length mismatch");
+        match self.checked_add_z3(other) {
+            Some(v) => v,
+            None => TritVec::new(&[]), // unreachable: lengths checked above
+        }
     }
 
     /// Consensus (per-coordinate median) of three vectors.
-    pub fn consensus3(a: &TritVec, b: &TritVec, c: &TritVec) -> TritVec {
-        assert_eq!(a.len(), b.len());
-        assert_eq!(a.len(), c.len());
-        TritVec(
+    /// `None` unless all three lengths agree.
+    pub fn checked_consensus3(a: &TritVec, b: &TritVec, c: &TritVec) -> Option<TritVec> {
+        if a.len() != b.len() || a.len() != c.len() {
+            return None;
+        }
+        Some(TritVec(
             (0..a.len())
                 .map(|i| Trit::consensus3(a.0[i], b.0[i], c.0[i]))
                 .collect(),
-        )
+        ))
     }
 
-    /// Shannon entropy of the trit distribution, in bits (max log₂3 ≈ 1.585).
-    /// This is the one float in the crate; it is a statistic, not arithmetic.
+    /// Consensus (per-coordinate median) of three vectors.
+    ///
+    /// # Panics
+    /// Panics unless all three lengths agree;
+    /// see [`TritVec::checked_consensus3`].
+    pub fn consensus3(a: &TritVec, b: &TritVec, c: &TritVec) -> TritVec {
+        assert_eq!(a.len(), b.len(), "consensus3 length mismatch");
+        assert_eq!(a.len(), c.len(), "consensus3 length mismatch");
+        match Self::checked_consensus3(a, b, c) {
+            Some(v) => v,
+            None => TritVec::new(&[]), // unreachable: lengths checked above
+        }
+    }
+
+    /// Shannon entropy of the trit distribution, in bits:
+    /// `H = −Σ pₜ log₂ pₜ` over the three values. `0 ≤ H ≤ log₂3 ≈ 1.585`,
+    /// with the maximum at the uniform distribution; the empty vector is
+    /// defined to have entropy 0. This is the one float in the crate; it
+    /// is a statistic, not arithmetic.
     pub fn entropy_bits(&self) -> f64 {
         if self.0.is_empty() {
             return 0.0;
@@ -745,7 +845,9 @@ impl TritVec {
 
 // ------------------------------------------------------- Z3 polynomials etc
 
-/// Evaluate a polynomial over Z₃ at `x` (coefficients little-endian).
+/// Evaluate a polynomial over Z₃ at `x` by Horner's rule (coefficients
+/// little-endian: `coeffs[i]` multiplies `xⁱ`). The empty polynomial
+/// evaluates to `Zero`.
 pub fn poly_eval_z3(coeffs: &[Trit], x: Trit) -> Trit {
     let mut acc = Trit::Zero;
     for c in coeffs.iter().rev() {
@@ -754,8 +856,12 @@ pub fn poly_eval_z3(coeffs: &[Trit], x: Trit) -> Trit {
     acc
 }
 
-/// Convolution over Z₃: `out[k] = Σ a[i]·b[k−i] (mod 3)`, reduced once per
-/// output (the silo-core 0.1.1 semantics: sum ordinary integers, mod at end).
+/// Convolution over Z₃: `out[k] = Σ a[i]·b[k−i] (mod 3)`, summed over
+/// the integers and reduced once per output. This is polynomial
+/// multiplication in Z₃\[x\]: `convolve_z3(a, b)` evaluated at `x` equals
+/// `poly_eval_z3(a, x) · poly_eval_z3(b, x)` in Z₃. If either input is
+/// empty the output is empty; otherwise the output length is
+/// `a.len() + b.len() − 1`.
 pub fn convolve_z3(a: &[Trit], b: &[Trit]) -> Vec<Trit> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
@@ -769,7 +875,9 @@ pub fn convolve_z3(a: &[Trit], b: &[Trit]) -> Vec<Trit> {
     cols.iter().map(|&c| Trit::from_mod3(c)).collect()
 }
 
-/// Determinant of a 3×3 trit matrix, in Z₃.
+/// Determinant of a 3×3 trit matrix, reduced mod 3 to a balanced
+/// residue. The sign in the cofactor formula is the ordinary integer
+/// sign; reduction mod 3 happens once, at the end.
 pub fn det3_z3(m: &[[Trit; 3]; 3]) -> Trit {
     let v = |i: usize, j: usize| m[i][j].value() as i64;
     let d = v(0, 0) * (v(1, 1) * v(2, 2) - v(1, 2) * v(2, 1))
@@ -780,10 +888,12 @@ pub fn det3_z3(m: &[[Trit; 3]; 3]) -> Trit {
 
 // ---------------------------------------------------------------- TritTrie
 
-/// A trie keyed by trit sequences — the data-structure parity slice.
-/// Each node branches 3 ways (Neg/Zero/Pos); lookup is O(key length),
-/// independent of how many keys are stored. This is what `ternary-btree`
-/// style applications reduce to once the key type is shared.
+/// A trie keyed by trit sequences. Each node branches 3 ways
+/// (Neg/Zero/Pos); `get`/`contains`/`longest_prefix_match` are
+/// O(key length), independent of how many keys are stored, and `insert`
+/// is O(key length) with a constant factor of two traversals (one to
+/// decide whether the key is new, one to store it). There is no deletion
+/// and no iteration; nodes are never pruned.
 #[derive(Debug, Default)]
 pub struct TritTrie<V> {
     value: Option<V>,
@@ -847,8 +957,12 @@ impl<V> TritTrie<V> {
         self.len == 0
     }
 
-    /// Longest common prefix length between `key` and any stored key —
-    /// the routing/nearest-prefix query ternary tries exist for.
+    /// Length of the longest prefix of `key` that is shared with at least
+    /// one stored key: walk down the trie while the child for each trit
+    /// exists, and return the depth reached. Note this prefix need not
+    /// itself be a stored key — if the only stored key is `[+, −, +]`,
+    /// the query `[+, −]` returns 2 although `[+, −]` was never inserted.
+    /// Use [`TritTrie::get`] to test whether a prefix is a stored key.
     pub fn longest_prefix_match(&self, key: &[Trit]) -> usize {
         let mut node = self;
         let mut depth = 0;

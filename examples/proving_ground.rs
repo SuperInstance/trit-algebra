@@ -24,7 +24,10 @@ fn main() {
         .map(|i| Trit::from_mod3(i.wrapping_mul(2654435761) >> 16))
         .collect();
     let packed = pack5(&stream);
-    assert_eq!(unpack5(&packed, stream.len()).unwrap(), stream);
+    assert_eq!(
+        unpack5(&packed, stream.len()).expect("valid packing"),
+        stream
+    );
     h = fnv(h, &packed);
     // Trie slice.
     let mut trie = TritTrie::new();
